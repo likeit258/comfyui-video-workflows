@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     直接问运行中的 ComfyUI 要 /object_info（已加载节点清单），再拿工作流 JSON 里的
-    node.type 去比；模型则是把工作流里提到的 *.safetensors / *.gguf 文件名，
-    与 models 目录下的实际文件做比对。
+    node.type 去比；模型则是把各节点 widgets_values（或 API 格式的 inputs）里
+    出现的 *.safetensors / *.gguf 文件名，与 models 目录下的实际文件做比对。
 
     比起“打开画布才报错”，这个能提前把缺什么列清楚。
 
@@ -61,12 +61,20 @@ Get-ChildItem $modelsDir -Recurse -File -ErrorAction SilentlyContinue |
     ForEach-Object { $modelIdx[$_.Name] = $true }
 Write-Host "模型文件: $($modelIdx.Count)`n" -ForegroundColor DarkGray
 
-# 这些是前端虚拟节点（由扩展的 JS 或新版前端直接注册），不会出现在 /object_info 里，
-# 报出来就是误报，提前排掉：
-#   Reroute / PrimitiveNode           -- ComfyUI 前端内置
-#   Note / MarkdownNote               -- 新版前端内置的注释类节点
-#   GetNode / SetNode                 -- ComfyUI-KJNodes 的 web/js/setgetnodes.js
+# 前端虚拟节点（由扩展 JS 或新版前端直接注册），不会出现在 /object_info 里，报出来就是误报：
+#   Reroute / PrimitiveNode / Note / MarkdownNote  -- ComfyUI 前端内置
+#   GetNode / SetNode                              -- ComfyUI-KJNodes 的 web/js/setgetnodes.js
 $virtual = @('Reroute', 'PrimitiveNode', 'Note', 'MarkdownNote', 'GetNode', 'SetNode')
+# 注释类节点里写的是说明文字（比如“想上 14B 请把这块换成 xxx.safetensors”），不当模型引用
+$noteTypes = @('Note', 'MarkdownNote')
+
+function Get-FlatStrings($v) {
+    if ($null -eq $v) { return }
+    if ($v -is [string]) { return $v }
+    if ($v -is [System.Collections.IDictionary]) { foreach ($k in $v.Keys) { Get-FlatStrings $v[$k] }; return }
+    if ($v -is [System.Collections.IEnumerable]) { foreach ($x in $v) { Get-FlatStrings $x }; return }
+    return
+}
 
 if (-not $Files) {
     $Files = Get-ChildItem $wfDir -Filter *.json -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
@@ -79,17 +87,33 @@ foreach ($n in $Files) {
     Write-Host "=== $n" -ForegroundColor Cyan
     if (-not (Test-Path $p)) { Write-Host "   文件不存在`n" -ForegroundColor Red; $bad++; continue }
 
-    $text = Get-Content $p -Raw
-    $json = $text | ConvertFrom-Json
-
+    $json = Get-Content $p -Raw | ConvertFrom-Json
     $cls = @()
-    if ($json.nodes) { $cls = $json.nodes | ForEach-Object { $_.type } }
+    $vals = @()
+
+    if ($json.PSObject.Properties.Name -contains 'nodes') {
+        # UI 格式（画布保存的那种）
+        $cls = $json.nodes | ForEach-Object { $_.type }
+        foreach ($nd in $json.nodes) {
+            if ($nd.type -in $noteTypes) { continue }
+            $vals += Get-FlatStrings $nd.widgets_values
+        }
+    }
+    else {
+        # API 格式（{id: {class_type, inputs}}）
+        foreach ($prop in $json.PSObject.Properties) {
+            $cls += $prop.Value.class_type
+            $vals += Get-FlatStrings $prop.Value.inputs
+        }
+    }
+
     $missingNodes = $cls | Where-Object { $_ -and -not $oi.ContainsKey($_) -and $_ -notin $virtual } | Sort-Object -Unique
 
-    # 只认 “文件名.safetensors/gguf” 这种，避开工作流里写入的 URL
-    $refs = [regex]::Matches($text, '(?<![/\w])([A-Za-z0-9_\-\.]+\.(?:safetensors|gguf|pt|pth|bin))') |
-            ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-    $missingModels = $refs | Where-Object { -not $modelIdx.ContainsKey($_) }
+    $refs = $vals |
+        Where-Object { $_ -match '\.(safetensors|gguf|pt|pth|bin)$' } |
+        ForEach-Object { ($_ -split '[\\/]')[-1] } |
+        Sort-Object -Unique
+    $missingModels = $refs | Where-Object { $modelIdx.Count -eq 0 -or -not $modelIdx.ContainsKey($_) }
 
     if ($missingNodes) { Write-Host "   缺节点 ($($missingNodes.Count)): $($missingNodes -join ', ')" -ForegroundColor Yellow }
     else { Write-Host "   节点: 齐全" -ForegroundColor Green }
