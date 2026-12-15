@@ -61,8 +61,12 @@ Get-ChildItem $modelsDir -Recurse -File -ErrorAction SilentlyContinue |
     ForEach-Object { $modelIdx[$_.Name] = $true }
 Write-Host "模型文件: $($modelIdx.Count)`n" -ForegroundColor DarkGray
 
-# 这几个是前端虚拟节点，不会出现在 object_info 里，不算缺失
-$virtual = @('Reroute', 'PrimitiveNode', 'Note')
+# 这些是前端虚拟节点（由扩展的 JS 或新版前端直接注册），不会出现在 /object_info 里，
+# 报出来就是误报，提前排掉：
+#   Reroute / PrimitiveNode           -- ComfyUI 前端内置
+#   Note / MarkdownNote               -- 新版前端内置的注释类节点
+#   GetNode / SetNode                 -- ComfyUI-KJNodes 的 web/js/setgetnodes.js
+$virtual = @('Reroute', 'PrimitiveNode', 'Note', 'MarkdownNote', 'GetNode', 'SetNode')
 
 if (-not $Files) {
     $Files = Get-ChildItem $wfDir -Filter *.json -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name
